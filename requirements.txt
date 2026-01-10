@@ -1,0 +1,10 @@
+gurux-common==1.0.13
+gurux_dlms==1.0.195
+
+# DB
+psycopg[binary,pool]==3.2.4
+
+# Quality-of-life (optional but useful)
+python-dotenv==1.0.1
+
+

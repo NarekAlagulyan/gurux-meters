@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import time
+from queue import Queue
+from typing import Any
+
+from psycopg_pool import ConnectionPool
+
+from meters_listener.config import Settings
+from meters_listener.db.init_db import init_db
+from meters_listener.logging import configure_logging
+from meters_listener.service.pipeline import Pipeline
+from meters_listener.service.tcp_listener import TcpPushListener
+from meters_listener.simulator.simulator import Simulator
+from meters_listener.templates import load_template
+
+logger = logging.getLogger(__name__)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="meters_listener")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    run = sub.add_parser("run", help="Run TCP DLMS push listener")
+    run.add_argument("--host", default=None)
+    run.add_argument("--port", type=int, default=None)
+    run.add_argument("--workers", type=int, default=None)
+    run.add_argument("--template", default=None)
+    run.add_argument("--frame-mode", default=None, choices=["auto", "wrapper", "raw"])
+    run.add_argument("--dlms-interface", default=None, choices=["WRAPPER", "HDLC"])
+
+    sim = sub.add_parser("simulate", help="Send simulated DLMS push traffic to a listener")
+    sim.add_argument("--host", required=True)
+    sim.add_argument("--port", type=int, required=True)
+    sim.add_argument("--meters", type=int, default=10)
+    sim.add_argument("--rate", type=float, default=1.0, help="messages per second per meter")
+    sim.add_argument("--template", default="dlms_clock_c")
+    sim.add_argument("--mode", choices=["plain", "encrypted"], default="plain")
+    sim.add_argument("--duration", type=int, default=30, help="seconds")
+    sim.add_argument(
+        "--ldn",
+        default=None,
+        help="If set, use this exact LDN (only allowed when --meters 1).",
+    )
+
+    init = sub.add_parser("init-db", help="Apply DB schema SQL to DATABASE_URL")
+    init.add_argument("--schema", required=True, help="Path to DB_Schema_1.2.sql")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Optional: load env vars from a local `.env` file if present.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+    except Exception:
+        pass
+
+    configure_logging(os.getenv("LOG_LEVEL", "INFO"))
+    args = build_parser().parse_args(argv)
+    settings = Settings.from_env()
+
+    if args.cmd == "init-db":
+        pool = ConnectionPool(conninfo=settings.database_url, min_size=1, max_size=2, open=True)
+        init_db(pool=pool, schema_path=args.schema)
+        pool.close()
+        logger.info("db_initialized schema=%s", args.schema)
+        return 0
+
+    if args.cmd == "run":
+        host = args.host or settings.host
+        port = args.port or settings.port
+        workers = args.workers or settings.workers
+        template_name = args.template or settings.template
+        frame_mode = args.frame_mode or settings.frame_mode
+        dlms_interface = args.dlms_interface or settings.dlms_interface
+
+        template = load_template(template_name)
+
+        q: Queue[Any] = Queue(maxsize=settings.queue_maxsize)
+        pool = ConnectionPool(
+            conninfo=settings.database_url,
+            min_size=1,
+            max_size=workers + 2,
+            open=True
+        )
+
+        pipeline = Pipeline(
+            in_queue=q,
+            pool=pool,
+            template=template,
+            workers=workers,
+            dlms_interface=dlms_interface,
+        )
+        pipeline.start()
+
+        listener = TcpPushListener(
+            host=host,
+            port=port,
+            out_queue=q,
+            frame_mode=frame_mode,
+        )
+        listener.start()
+
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            logger.info("shutting_down")
+        finally:
+            listener.stop()
+            pipeline.stop()
+            pool.close()
+        return 0
+
+    if args.cmd == "simulate":
+        template = load_template(args.template)
+        sim = Simulator(
+            host=args.host,
+            port=args.port,
+            meters=args.meters,
+            rate=args.rate,
+            template=template,
+            mode=args.mode,
+            ldn=args.ldn,
+        )
+        sim.run(duration_seconds=args.duration)
+        return 0
+
+    raise ValueError(args.cmd)
