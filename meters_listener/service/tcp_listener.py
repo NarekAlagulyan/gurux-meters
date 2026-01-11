@@ -66,7 +66,9 @@ class TcpPushListener:
                 except OSError:
                     continue
                 threading.Thread(
-                    target=self._handle_client, args=(conn, addr), daemon=True
+                    target=self._handle_client,
+                    args=(conn, addr),
+                    daemon=True
                 ).start()
 
     def _handle_client(self, conn: socket.socket, addr: tuple[str, int]) -> None:
@@ -95,6 +97,7 @@ class TcpPushListener:
                                 frame=fr,
                             )
                         )
+                        logger.info(list(self._queue.queue))
         finally:
             logger.info("client_disconnected peer=%s", addr)
 

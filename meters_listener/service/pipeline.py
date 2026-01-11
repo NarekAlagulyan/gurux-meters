@@ -6,7 +6,7 @@ from queue import Queue
 from threading import Event, Thread, current_thread
 from typing import Optional
 
-from psycopg_pool import ConnectionPool
+from sqlalchemy.orm import Session, sessionmaker
 
 from meters_listener.db.repo import Repo
 from meters_listener.dlms.gurux_decoder import GuruxPushDecoder
@@ -22,13 +22,13 @@ class Pipeline:
             self,
             *,
             in_queue: Queue[InboundFrame],
-            pool: ConnectionPool,
+            session_factory: sessionmaker[Session],
             template: PushTemplate,
             workers: int = 4,
             dlms_interface: str = "WRAPPER",
     ):
         self._q = in_queue
-        self._repo = Repo(pool)
+        self._repo = Repo(session_factory)
         self._template = template
         self._decoder = GuruxPushDecoder(interface=dlms_interface)
         self._workers = workers
@@ -51,7 +51,7 @@ class Pipeline:
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
             try:
-                inbound = self._q.get(timeout=0.5)
+                inbound = self._q.get()
             except Exception:
                 continue
             try:
@@ -69,54 +69,46 @@ class Pipeline:
         repo = self._repo
         peer = (inbound.peer_ip, inbound.peer_port)
 
-        # Best-effort identification strategy:
-        # 1) Try decode without meter (works for plain).
-        # 2) If system title is available, try map to serial_number and fetch meter.
-        meter = None
-        decode = None
+        # Identification strategy (ordered to work for encrypted pushes):
+        # 1) By source IP (meter.ip_module) when available.
+        # 2) By SystemTitle (extractable without keys) → serial heuristic.
+        # 3) Plain-text decode without meter keys → first value is LDN.
+        meter = repo.get_meter_by_ip(inbound.peer_ip)
+        if meter:
+            logger.info("meter_identified_by_ip peer=%s meter_id=%s ldn=%s", peer, meter.meter_id, meter.ldn)
 
-        try:
-            decode = self._decoder.decode(
-                frame=inbound.frame,
-                meter=None,
-                template=self._template
-            )
-        except Exception:
-            decode = None
+        system_title = self._decoder.extract_system_title(inbound.frame)
+        if meter is None and system_title is not None:
+            serial = guess_serial_from_system_title(system_title)
+            if serial is not None:
+                meter = repo.get_meter_by_serial(serial)
+                if meter:
+                    logger.info(
+                        "meter_identified_by_system_title peer=%s meter_id=%s ldn=%s serial=%s",
+                        peer,
+                        meter.meter_id,
+                        meter.ldn,
+                        serial,
+                    )
 
-        if decode and decode.values:
-            ldn_guess = str(decode.values[0])
-            meter = repo.get_meter_by_ldn(ldn_guess)
-            if meter:
-                # Re-decode with keys to decrypt full content if needed.
-                decode = self._decoder.decode(
-                    frame=inbound.frame,
-                    meter=meter,
-                    template=self._template
-                )
+        plain_decode = None
+        if meter is None:
+            try:
+                plain_decode = self._decoder.decode(frame=inbound.frame, meter=None, template=self._template)
+            except Exception:
+                plain_decode = None
+            if plain_decode and plain_decode.values:
+                ldn_guess = str(plain_decode.values[0])
+                meter = repo.get_meter_by_ldn(ldn_guess)
+                if meter:
+                    logger.info(
+                        "meter_identified_by_ldn peer=%s meter_id=%s ldn=%s",
+                        peer,
+                        meter.meter_id,
+                        meter.ldn,
+                    )
 
         if meter is None:
-            # Try system-title → serial_number heuristic.
-            try:
-                tmp = self._decoder.decode(
-                    frame=inbound.frame,
-                    meter=None,
-                    template=self._template
-                )
-                if tmp.system_title:
-                    serial = guess_serial_from_system_title(tmp.system_title)
-                    if serial is not None:
-                        meter = repo.get_meter_by_serial(serial)
-                        if meter:
-                            decode = self._decoder.decode(
-                                frame=inbound.frame,
-                                meter=meter,
-                                template=self._template
-                            )
-            except Exception:
-                pass
-
-        if meter is None or decode is None:
             repo.insert_listener_log(
                 event_type="frame_discarded",
                 severity="warning",
@@ -125,14 +117,24 @@ class Pipeline:
             )
             return
 
-        ldn = str(decode.values[0]) if decode.values else meter.ldn
-
         # Persist raw frame first (schema requires meter_id).
-        push_id = repo.insert_push_raw(
-            meter_id=meter.meter_id,
-            received_at=inbound.received_at,
-            raw_frame=inbound.frame
-        )
+        push_id = repo.insert_push_raw(meter_id=meter.meter_id, received_at=inbound.received_at, raw_frame=inbound.frame)
+
+        # Decode (and decrypt if keys are available) AFTER raw is persisted.
+        try:
+            decode = self._decoder.decode(frame=inbound.frame, meter=meter, template=self._template)
+        except Exception as e:
+            repo.insert_listener_log(
+                event_type="parse_error",
+                severity="warning",
+                meter_id=meter.meter_id,
+                push_id=push_id,
+                source_ip=inbound.peer_ip,
+                message=f"Failed to decode/decrypt push: {type(e).__name__}: {e}",
+            )
+            return
+
+        ldn = str(decode.values[0]) if decode.values else meter.ldn
 
         payload = self._decoder.to_payload(
             values=decode.values,

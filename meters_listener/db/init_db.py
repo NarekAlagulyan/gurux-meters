@@ -1,14 +1,18 @@
 from __future__ import annotations
 
-from pathlib import Path
+from sqlalchemy.engine import Engine
 
-from psycopg_pool import ConnectionPool
+from meters_listener.db.models import Base
+from meters_listener.db.session import ensure_extensions
 
 
-def init_db(*, pool: ConnectionPool, schema_path: str) -> None:
-    """Apply the client-provided SQL schema to the configured database."""
-    path = Path(schema_path).expanduser().resolve()
-    sql = path.read_text(encoding="utf-8")
-    with pool.connection() as conn:
-        conn.execute(sql)
-        conn.commit()
+def init_db(*, engine: Engine, drop: bool = False) -> None:
+    """
+    Initialize database schema using SQLAlchemy models.
+    This removes the need to apply DB_Schema_1.2.sql manually.
+    """
+    ensure_extensions(engine)
+    if drop:
+        Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+

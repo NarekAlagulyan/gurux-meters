@@ -7,10 +7,12 @@ import time
 from queue import Queue
 from typing import Any
 
-from psycopg_pool import ConnectionPool
+from sqlalchemy.orm import Session, sessionmaker
 
 from meters_listener.config import Settings
 from meters_listener.db.init_db import init_db
+from meters_listener.db.seed import seed_test_meters
+from meters_listener.db.session import create_db_engine, create_session_factory
 from meters_listener.logging import configure_logging
 from meters_listener.service.pipeline import Pipeline
 from meters_listener.service.tcp_listener import TcpPushListener
@@ -46,8 +48,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="If set, use this exact LDN (only allowed when --meters 1).",
     )
 
-    init = sub.add_parser("init-db", help="Apply DB schema SQL to DATABASE_URL")
-    init.add_argument("--schema", required=True, help="Path to DB_Schema_1.2.sql")
+    init = sub.add_parser("init-db", help="Create DB schema using SQLAlchemy models")
+    init.add_argument(
+        "--schema",
+        required=False,
+        help="Deprecated. Kept for compatibility; schema is created from ORM models.",
+    )
+    init.add_argument(
+        "--drop",
+        action="store_true",
+        help="Drop all known tables before creating them (DANGEROUS).",
+    )
+
+    seed = sub.add_parser("seed-test-meters", help="Insert sample meters for local testing (ORM)")
 
     return p
 
@@ -64,12 +77,20 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging(os.getenv("LOG_LEVEL", "INFO"))
     args = build_parser().parse_args(argv)
     settings = Settings.from_env()
+    engine = create_db_engine(settings.database_url)
+    session_factory: sessionmaker[Session] = create_session_factory(engine)
 
     if args.cmd == "init-db":
-        pool = ConnectionPool(conninfo=settings.database_url, min_size=1, max_size=2, open=True)
-        init_db(pool=pool, schema_path=args.schema)
-        pool.close()
-        logger.info("db_initialized schema=%s", args.schema)
+        init_db(engine=engine, drop=bool(getattr(args, "drop", False)))
+        if getattr(args, "schema", None):
+            logger.info("db_initialized (schema arg ignored) schema=%s", args.schema)
+        else:
+            logger.info("db_initialized")
+        return 0
+
+    if args.cmd == "seed-test-meters":
+        res = seed_test_meters(session_factory)
+        logger.info("seed_test_meters_done inserted=%s skipped=%s", res.inserted, res.skipped)
         return 0
 
     if args.cmd == "run":
@@ -81,18 +102,12 @@ def main(argv: list[str] | None = None) -> int:
         dlms_interface = args.dlms_interface or settings.dlms_interface
 
         template = load_template(template_name)
-
         q: Queue[Any] = Queue(maxsize=settings.queue_maxsize)
-        pool = ConnectionPool(
-            conninfo=settings.database_url,
-            min_size=1,
-            max_size=workers + 2,
-            open=True
-        )
+        # SQLAlchemy engine manages pooling internally.
 
         pipeline = Pipeline(
             in_queue=q,
-            pool=pool,
+            session_factory=session_factory,
             template=template,
             workers=workers,
             dlms_interface=dlms_interface,
@@ -115,7 +130,6 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             listener.stop()
             pipeline.stop()
-            pool.close()
         return 0
 
     if args.cmd == "simulate":

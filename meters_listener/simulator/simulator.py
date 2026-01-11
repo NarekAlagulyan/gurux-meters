@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import logging
 import random
 import socket
@@ -17,6 +19,7 @@ from gurux_dlms.enums.DataType import DataType
 from gurux_dlms.enums.InterfaceType import InterfaceType
 from gurux_dlms.internal._GXCommon import _GXCommon
 from gurux_dlms.secure import GXDLMSSecureClient
+from gurux_dlms.enums.Security import Security
 
 from meters_listener.templates import PushTemplate
 
@@ -126,10 +129,6 @@ class Simulator:
 
         if self.mode == "encrypted":
             # Enable ciphering for the generated PDU.
-            import os
-            from gurux_dlms.enums.Security import Security
-            from gurux_dlms.GXByteBuffer import GXByteBuffer as _BB
-
             st_hex = os.getenv("SIM_SYSTEM_TITLE_HEX")
             bc_hex = os.getenv("SIM_BLOCK_CIPHER_KEY_HEX")
             ak_hex = os.getenv("SIM_AUTH_KEY_HEX")
@@ -138,9 +137,9 @@ class Simulator:
                     "Encrypted simulator mode requires SIM_SYSTEM_TITLE_HEX, "
                     "SIM_BLOCK_CIPHER_KEY_HEX, SIM_AUTH_KEY_HEX"
                 )
-            client.ciphering.systemTitle = _BB.hexToBytes(st_hex)
-            client.ciphering.blockCipherKey = _BB.hexToBytes(bc_hex)
-            client.ciphering.authenticationKey = _BB.hexToBytes(ak_hex)
+            client.ciphering.systemTitle = GXByteBuffer.hexToBytes(st_hex)
+            client.ciphering.blockCipherKey = GXByteBuffer.hexToBytes(bc_hex)
+            client.ciphering.authenticationKey = GXByteBuffer.hexToBytes(ak_hex)
             client.ciphering.security = Security.AUTHENTICATION_ENCRYPTION
 
             # Cipher the PDU in-place using GXDLMS ciphering logic.

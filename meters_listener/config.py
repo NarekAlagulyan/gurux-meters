@@ -21,7 +21,7 @@ class Settings:
     dlms_security: str = "AUTO"  # AUTO|NONE|AUTH|ENC|AUTH_ENC
 
     # DB
-    database_url: str = "postgresql://postgres:postgres@localhost:5432/meters"
+    database_url: str = "postgresql://postgres:postgres@localhost:5499/postgres"
 
     @staticmethod
     def from_env() -> "Settings":
@@ -39,7 +39,8 @@ class Settings:
             dlms_interface=os.getenv("DLMS_INTERFACE", "WRAPPER"),
             dlms_security=os.getenv("DLMS_SECURITY", "AUTO"),
             database_url=os.getenv(
-                "DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/meters"
+                "DATABASE_URL",
+                "postgresql://postgres:postgres@localhost:5499/postgres"
             ),
         )
 

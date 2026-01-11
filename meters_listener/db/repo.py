@@ -4,9 +4,13 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional
 
-from psycopg_pool import ConnectionPool
-from psycopg.types.json import Jsonb
+from sqlalchemy import select, update
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.sql import cast
+from sqlalchemy.dialects.postgresql import INET
 
+from meters_listener.db.models import AuditLog, ListenerLog, Meter, PushMessageRaw, ReadingDecrypted
 from meters_listener.models import MeterKeys
 
 
@@ -16,66 +20,74 @@ def _uuid_to_key_bytes(u: uuid.UUID) -> bytes:
 
 
 class Repo:
-    def __init__(self, pool: ConnectionPool):
-        self._pool = pool
+    def __init__(self, session_factory: sessionmaker[Session]):
+        self._sf = session_factory
 
     def get_meter_by_ldn(self, ldn: str) -> Optional[MeterKeys]:
-        sql = """
-        SELECT meter_id, ldn, device_id, serial_number,
-               encryption_key, authentification_key, broadcast_key, lls_key
-        FROM meter
-        WHERE ldn = %s
-        ORDER BY changed_at DESC NULLS LAST, created_at DESC
-        LIMIT 1
-        """
-        with self._pool.connection() as conn:
-            row = conn.execute(sql, (ldn,)).fetchone()
-        return self._row_to_meter(row) if row else None
+        with self._sf() as s:
+            m = (
+                s.execute(
+                    select(Meter)
+                    .where(Meter.ldn == ldn)
+                    .order_by(Meter.changed_at.desc().nullslast(), Meter.created_at.desc())
+                    .limit(1)
+                )
+                .scalars()
+                .first()
+            )
+        return self._meter_to_keys(m) if m else None
 
     def get_meter_by_serial(self, serial_number: int) -> Optional[MeterKeys]:
-        sql = """
-        SELECT meter_id, ldn, device_id, serial_number,
-               encryption_key, authentification_key, broadcast_key, lls_key
-        FROM meter
-        WHERE serial_number = %s
-        ORDER BY changed_at DESC NULLS LAST, created_at DESC
-        LIMIT 1
-        """
-        with self._pool.connection() as conn:
-            row = conn.execute(sql, (serial_number,)).fetchone()
-        return self._row_to_meter(row) if row else None
+        with self._sf() as s:
+            m = (
+                s.execute(
+                    select(Meter)
+                    .where(Meter.serial_number == serial_number)
+                    .order_by(Meter.changed_at.desc().nullslast(), Meter.created_at.desc())
+                    .limit(1)
+                )
+                .scalars()
+                .first()
+            )
+        return self._meter_to_keys(m) if m else None
 
-    def insert_push_raw(
-        self, *, meter_id: int, received_at: datetime, raw_frame: bytes
-    ) -> int:
-        sql = """
-        INSERT INTO push_message_raw (meter_id, source_sent, push_message)
-        VALUES (%s, %s, %s)
-        RETURNING id
+    def get_meter_by_ip(self, ip: str) -> Optional[MeterKeys]:
         """
-        with self._pool.connection() as conn:
-            row = conn.execute(sql, (meter_id, received_at, raw_frame)).fetchone()
-            conn.commit()
-        return int(row[0])
+        Best-effort lookup by meter's configured module IP (useful when encrypted pushes don't expose LDN).
+        """
+        with self._sf() as s:
+            m = (
+                s.execute(
+                    select(Meter)
+                    .where(Meter.ip_module == cast(ip, INET))
+                    .order_by(Meter.changed_at.desc().nullslast(), Meter.created_at.desc())
+                    .limit(1)
+                )
+                .scalars()
+                .first()
+            )
+        return self._meter_to_keys(m) if m else None
+
+    def insert_push_raw(self, *, meter_id: int, received_at: datetime, raw_frame: bytes) -> int:
+        with self._sf() as s:
+            row = PushMessageRaw(meter_id=meter_id, source_sent=received_at, push_message=raw_frame)
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return int(row.id)
 
     def mark_push_decoded(self, *, push_id: int, read_at: datetime) -> None:
-        sql = "UPDATE push_message_raw SET read_at = %s WHERE id = %s"
-        with self._pool.connection() as conn:
-            conn.execute(sql, (read_at, push_id))
-            conn.commit()
+        with self._sf() as s:
+            s.execute(update(PushMessageRaw).where(PushMessageRaw.id == push_id).values(read_at=read_at))
+            s.commit()
 
-    def insert_reading_decrypted(
-        self, *, push_id: int, meter_id: int, payload: dict[str, Any]
-    ) -> int:
-        sql = """
-        INSERT INTO reading_decrypted (push_id, meter_id, decrypted_message)
-        VALUES (%s, %s, %s)
-        RETURNING id
-        """
-        with self._pool.connection() as conn:
-            row = conn.execute(sql, (push_id, meter_id, Jsonb(payload))).fetchone()
-            conn.commit()
-        return int(row[0])
+    def insert_reading_decrypted(self, *, push_id: int, meter_id: int, payload: dict[str, Any]) -> int:
+        with self._sf() as s:
+            row = ReadingDecrypted(push_id=push_id, meter_id=meter_id, decrypted_message=payload)
+            s.add(row)
+            s.commit()
+            s.refresh(row)
+            return int(row.id)
 
     def insert_audit(
         self,
@@ -87,23 +99,17 @@ class Repo:
         push_id: Optional[int] = None,
         details: Optional[dict[str, Any]] = None,
     ) -> None:
-        sql = """
-        INSERT INTO audit_log (meter_id, push_id, event_type, severity, message, details)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        """
-        with self._pool.connection() as conn:
-            conn.execute(
-                sql,
-                (
-                    meter_id,
-                    push_id,
-                    event_type,
-                    severity,
-                    message,
-                    Jsonb(details) if details is not None else None,
-                ),
+        with self._sf() as s:
+            row = AuditLog(
+                meter_id=meter_id,
+                push_id=push_id,
+                event_type=event_type,
+                severity=severity,
+                message=message,
+                details=details,
             )
-            conn.commit()
+            s.add(row)
+            s.commit()
 
     def insert_listener_log(
         self,
@@ -118,47 +124,32 @@ class Repo:
         attempted_key: Optional[str] = None,
         expected_key: Optional[str] = None,
     ) -> None:
-        sql = """
-        INSERT INTO listener_log (
-            meter_id, push_id, event_type, severity,
-            source_ip, message,
-            auth_status, attempted_key, expected_key
-        )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """
-        with self._pool.connection() as conn:
-            conn.execute(
-                sql,
-                (
-                    meter_id,
-                    push_id,
-                    event_type,
-                    severity,
-                    source_ip,
-                    message,
-                    auth_status,
-                    attempted_key,
-                    expected_key,
-                ),
+        with self._sf() as s:
+            row = ListenerLog(
+                meter_id=meter_id,
+                push_id=push_id,
+                event_type=event_type,
+                severity=severity,
+                source_ip=source_ip,
+                message=message,
+                auth_status=auth_status,
+                attempted_key=attempted_key,
+                expected_key=expected_key,
             )
-            conn.commit()
+            s.add(row)
+            s.commit()
 
     @staticmethod
-    def _row_to_meter(row: Any) -> MeterKeys:
-        # psycopg returns UUID columns as uuid.UUID by default.
-        enc: uuid.UUID = row[4]
-        auth: uuid.UUID = row[5]
-        bc: uuid.UUID = row[6]
-        lls: uuid.UUID = row[7]
+    def _meter_to_keys(m: Meter) -> MeterKeys:
         return MeterKeys(
-            meter_id=int(row[0]),
-            ldn=str(row[1]),
-            device_id=row[2],
-            serial_number=row[3],
-            encryption_key=_uuid_to_key_bytes(enc),
-            authentication_key=_uuid_to_key_bytes(auth),
-            broadcast_key=_uuid_to_key_bytes(bc),
-            lls_key=_uuid_to_key_bytes(lls),
+            meter_id=int(m.meter_id),
+            ldn=str(m.ldn),
+            device_id=m.device_id,
+            serial_number=m.serial_number,
+            encryption_key=_uuid_to_key_bytes(m.encryption_key),
+            authentication_key=_uuid_to_key_bytes(m.authentification_key),
+            broadcast_key=_uuid_to_key_bytes(m.broadcast_key),
+            lls_key=_uuid_to_key_bytes(m.lls_key),
         )
 
 

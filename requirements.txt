@@ -3,6 +3,7 @@ gurux_dlms==1.0.195
 
 # DB
 psycopg[binary,pool]==3.2.4
+SQLAlchemy==2.0.25
 
 # Quality-of-life (optional but useful)
 python-dotenv==1.0.1

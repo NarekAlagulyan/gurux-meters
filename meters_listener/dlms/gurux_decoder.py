@@ -127,6 +127,13 @@ class GuruxPushDecoder:
             payload["fields"][field.name] = values[idx] if idx < len(values) else None
         return payload
 
+    def extract_system_title(self, frame: bytes) -> Optional[SystemTitle]:
+        """
+        Best-effort extraction of DLMS system title from the incoming frame without needing keys.
+        Useful for identifying which meter keys to use for decryption.
+        """
+        return self._extract_system_title(frame)
+
     def _extract_system_title(self, frame: bytes) -> Optional[SystemTitle]:
         """
         Extract system title if present in a GeneralGloCiphering wrapper inside the frame.
