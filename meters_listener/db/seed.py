@@ -71,3 +71,53 @@ def seed_test_meters(session_factory: sessionmaker[Session]) -> SeedResult:
     return SeedResult(inserted=inserted, skipped=skipped)
 
 
+
+
+def seed_sim_meters(
+    session_factory: sessionmaker[Session],
+    *,
+    count: int,
+    ldn_prefix: str = "ESR_SIM_",
+    start_index: int = 0,
+    key_type: str = "management",
+) -> SeedResult:
+    """
+    Seed a batch of simulated meters that match simulator-generated LDNs:
+      ESR_SIM_0000..ESR_SIM_0999 (default).
+
+    Keys are random UUIDs (stored as UUID, used as raw 16-byte key material via UUID.bytes).
+    Idempotent by LDN (if meter exists, it is skipped).
+    """
+    if count < 1:
+        return SeedResult(inserted=0, skipped=0)
+
+    inserted = 0
+    skipped = 0
+
+    with session_factory() as session:
+        for i in range(start_index, start_index + count):
+            ldn = f"{ldn_prefix}{i:04d}"
+            exists = (
+                session.execute(select(Meter.meter_id).where(Meter.ldn == ldn).limit(1))
+                .scalars()
+                .first()
+            )
+            if exists:
+                skipped += 1
+                continue
+
+            session.add(
+                Meter(
+                    ldn=ldn,
+                    serial_number=90_000_000 + i,
+                    key_type=key_type,
+                    encryption_key=uuid.uuid4(),
+                    authentification_key=uuid.uuid4(),
+                    broadcast_key=uuid.uuid4(),
+                    lls_key=uuid.uuid4(),
+                )
+            )
+            inserted += 1
+        session.commit()
+
+    return SeedResult(inserted=inserted, skipped=skipped)

@@ -51,6 +51,24 @@ def _encode_structure(settings, values: list[Any]) -> GXByteBuffer:
     return bb
 
 
+@dataclass(frozen=True)
+class SimulatorMeter:
+    ldn: str
+    serial_number: int | None
+    encryption_key_bytes: bytes
+    authentication_key_bytes: bytes
+
+
+def _system_title_from_serial(serial: int | None) -> bytes:
+    """
+    Build an 8-byte system title whose last 4 bytes encode the serial number.
+    This matches the listener heuristic: last 4 bytes → uint32 serial.
+    """
+    if serial is None:
+        serial = 0
+    return b"SIMT" + int(serial).to_bytes(4, "big", signed=False)
+
+
 @dataclass
 class Simulator:
     host: str
@@ -60,6 +78,7 @@ class Simulator:
     template: PushTemplate
     mode: str = "plain"  # plain|encrypted
     ldn: str | None = None
+    meters_data: list[SimulatorMeter] | None = None
 
     def run(self, *, duration_seconds: int = 30) -> None:
         """
@@ -73,14 +92,20 @@ class Simulator:
         end = time.time() + duration_seconds
         interval = 1.0 / max(self.rate, 0.0001)
 
-        for i in range(self.meters):
+        # Stagger starts slightly.
+        for _ in range(self.meters if self.meters_data is None else len(self.meters_data)):
             # Stagger starts slightly.
             time.sleep(0.001)
 
         sent = 0
         while time.time() < end:
-            for meter_idx in range(self.meters):
-                frame = self._build_frame(meter_idx)
+            if self.meters_data is None:
+                meter_items: list[tuple[int, SimulatorMeter | None]] = [(i, None) for i in range(self.meters)]
+            else:
+                meter_items = list(enumerate(self.meters_data))
+
+            for meter_idx, meter in meter_items:
+                frame = self._build_frame(meter_idx, meter)
                 self._send(frame)
                 sent += 1
             time.sleep(interval)
@@ -90,7 +115,7 @@ class Simulator:
         with socket.create_connection((self.host, self.port), timeout=2.0) as s:
             s.sendall(frame)
 
-    def _build_frame(self, meter_idx: int) -> bytes:
+    def _build_frame(self, meter_idx: int, meter: SimulatorMeter | None) -> bytes:
         if self.ldn is not None and self.meters != 1:
             raise ValueError("--ldn can only be used when --meters 1")
 
@@ -105,8 +130,13 @@ class Simulator:
 
         values: list[Any] = []
         for f in self.template.fields:
-            if f.name == "ldn" and self.ldn is not None:
-                values.append(self.ldn)
+            if f.name == "ldn":
+                if self.ldn is not None:
+                    values.append(self.ldn)
+                elif meter is not None:
+                    values.append(meter.ldn)
+                else:
+                    values.append(_encode_dummy_value(f.name, meter_idx))
             else:
                 values.append(_encode_dummy_value(f.name, meter_idx))
         payload = _encode_structure(client.settings, values)
@@ -129,17 +159,23 @@ class Simulator:
 
         if self.mode == "encrypted":
             # Enable ciphering for the generated PDU.
-            st_hex = os.getenv("SIM_SYSTEM_TITLE_HEX")
-            bc_hex = os.getenv("SIM_BLOCK_CIPHER_KEY_HEX")
-            ak_hex = os.getenv("SIM_AUTH_KEY_HEX")
-            if not (st_hex and bc_hex and ak_hex):
-                raise RuntimeError(
-                    "Encrypted simulator mode requires SIM_SYSTEM_TITLE_HEX, "
-                    "SIM_BLOCK_CIPHER_KEY_HEX, SIM_AUTH_KEY_HEX"
-                )
-            client.ciphering.systemTitle = GXByteBuffer.hexToBytes(st_hex)
-            client.ciphering.blockCipherKey = GXByteBuffer.hexToBytes(bc_hex)
-            client.ciphering.authenticationKey = GXByteBuffer.hexToBytes(ak_hex)
+            if meter is not None:
+                client.ciphering.systemTitle = _system_title_from_serial(meter.serial_number)
+                client.ciphering.blockCipherKey = bytearray(meter.encryption_key_bytes)
+                client.ciphering.authenticationKey = bytearray(meter.authentication_key_bytes)
+            else:
+                st_hex = os.getenv("SIM_SYSTEM_TITLE_HEX")
+                bc_hex = os.getenv("SIM_BLOCK_CIPHER_KEY_HEX")
+                ak_hex = os.getenv("SIM_AUTH_KEY_HEX")
+                if not (st_hex and bc_hex and ak_hex):
+                    raise RuntimeError(
+                        "Encrypted simulator mode requires SIM_SYSTEM_TITLE_HEX, "
+                        "SIM_BLOCK_CIPHER_KEY_HEX, SIM_AUTH_KEY_HEX "
+                        "(or use --from-db to load per-meter keys)"
+                    )
+                client.ciphering.systemTitle = GXByteBuffer.hexToBytes(st_hex)
+                client.ciphering.blockCipherKey = GXByteBuffer.hexToBytes(bc_hex)
+                client.ciphering.authenticationKey = GXByteBuffer.hexToBytes(ak_hex)
             client.ciphering.security = Security.AUTHENTICATION_ENCRYPTION
 
             # Cipher the PDU in-place using GXDLMS ciphering logic.

@@ -11,12 +11,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from meters_listener.config import Settings
 from meters_listener.db.init_db import init_db
-from meters_listener.db.seed import seed_test_meters
+from meters_listener.db.seed import seed_sim_meters, seed_test_meters
 from meters_listener.db.session import create_db_engine, create_session_factory
+from meters_listener.db.models import Meter
 from meters_listener.logging import configure_logging
 from meters_listener.service.pipeline import Pipeline
 from meters_listener.service.tcp_listener import TcpPushListener
-from meters_listener.simulator.simulator import Simulator
+from meters_listener.simulator.simulator import Simulator, SimulatorMeter
 from meters_listener.templates import load_template
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="If set, use this exact LDN (only allowed when --meters 1).",
     )
+    sim.add_argument(
+        "--from-db",
+        action="store_true",
+        help="Load meters+keys from DB (required to simulate many encrypted meters realistically).",
+    )
+    sim.add_argument(
+        "--db-ldn-prefix",
+        default="ESR_SIM_",
+        help="When --from-db is set, only load meters whose LDN starts with this prefix.",
+    )
 
     init = sub.add_parser("init-db", help="Create DB schema using SQLAlchemy models")
     init.add_argument(
@@ -61,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     seed = sub.add_parser("seed-test-meters", help="Insert sample meters for local testing (ORM)")
+
+    seed_sim = sub.add_parser("seed-sim-meters", help="Insert N simulated meters (ORM)")
+    seed_sim.add_argument("--count", type=int, default=1000)
+    seed_sim.add_argument("--ldn-prefix", default="ESR_SIM_")
+    seed_sim.add_argument("--start-index", type=int, default=0)
 
     return p
 
@@ -91,6 +107,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "seed-test-meters":
         res = seed_test_meters(session_factory)
         logger.info("seed_test_meters_done inserted=%s skipped=%s", res.inserted, res.skipped)
+        return 0
+
+    if args.cmd == "seed-sim-meters":
+        res = seed_sim_meters(
+            session_factory,
+            count=int(args.count),
+            ldn_prefix=str(args.ldn_prefix),
+            start_index=int(args.start_index),
+        )
+        logger.info(
+            "seed_sim_meters_done inserted=%s skipped=%s count=%s prefix=%s start=%s",
+            res.inserted,
+            res.skipped,
+            args.count,
+            args.ldn_prefix,
+            args.start_index,
+        )
         return 0
 
     if args.cmd == "run":
@@ -134,6 +167,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "simulate":
         template = load_template(args.template)
+        meters_data: list[SimulatorMeter] | None = None
+        if args.from_db:
+            with session_factory() as s:
+                rows = (
+                    s.query(Meter)
+                    .filter(Meter.ldn.like(f"{args.db_ldn_prefix}%"))
+                    .order_by(Meter.ldn.asc())
+                    .limit(int(args.meters))
+                    .all()
+                )
+            meters_data = [
+                SimulatorMeter(
+                    ldn=r.ldn,
+                    serial_number=int(r.serial_number) if r.serial_number is not None else None,
+                    encryption_key_bytes=r.encryption_key.bytes,
+                    authentication_key_bytes=r.authentification_key.bytes,
+                )
+                for r in rows
+            ]
+            logger.info("simulate_loaded_meters_from_db count=%s prefix=%s", len(meters_data), args.db_ldn_prefix)
+
         sim = Simulator(
             host=args.host,
             port=args.port,
@@ -142,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             template=template,
             mode=args.mode,
             ldn=args.ldn,
+            meters_data=meters_data,
         )
         sim.run(duration_seconds=args.duration)
         return 0

@@ -97,7 +97,14 @@ class TcpPushListener:
                                 frame=fr,
                             )
                         )
-                        logger.info(list(self._queue.queue))
+                        preview = fr[:32].hex().upper()
+                        logger.info(
+                            "frame_enqueued peer=%s bytes=%s qsize=%s hex32=%s",
+                            addr,
+                            len(fr),
+                            self._queue.qsize(),
+                            preview,
+                        )
         finally:
             logger.info("client_disconnected peer=%s", addr)
 
